@@ -219,4 +219,103 @@ class MainActivity : AppCompatActivity() {
                     if (box != null) {
                         activeBoxQr = box.qrCode
                         renderBox(box.qrCode)
-                        showBanner("${if (mode == Mode.OUT) "RASXOD" else "VOZVRAT"}: Korobka ochildi. Endi mahsulotni skanerlang!", "#FEF3C
+                        val modeLabel = if (mode == Mode.OUT) "RASXOD" else "VOZVRAT"
+                        showBanner("$modeLabel: Korobka ochildi. Endi mahsulotni skanerlang!", "#FEF3C7", "#92400E")
+                        beepShort(); return@launch
+                    }
+                    val currentQr = activeBoxQr ?: run { feedbackError("Avval korobka QR kodini skanerlang!"); return@launch }
+                    processProductScan(currentQr, code, mode)
+                }
+            }
+        }
+    }
+
+    private suspend fun processProductScan(boxQr: String, productCode: String, currentMode: Mode) {
+        val items = dao.getBoxItems(boxQr)
+        if (items.isEmpty()) { feedbackError("Korobka ichida mahsulot yo‘q"); return }
+        val mapping = dao.getProductBarcode(productCode)
+        val matched = mapping?.let { m ->
+            items.firstOrNull { it.size.equals(m.size, true) && (m.color.isBlank() || it.color.equals(m.color, true)) }
+        }
+        if (matched != null) {
+            applyMovement(boxQr, matched, productCode, currentMode, 1)
+        } else if (items.size == 1) {
+            bindBarcodeAndApply(boxQr, items.first(), productCode, currentMode)
+        } else {
+            val labels = items.map { "${it.size} (${it.color}) — Qoldiq: ${it.qtyCurrent}" }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("Shtrix-kodni razmerga bog‘lash")
+                .setItems(labels) { _, which -> lifecycleScope.launch { bindBarcodeAndApply(boxQr, items[which], productCode, currentMode) } }
+                .setNegativeButton("Bekor", null)
+                .show()
+        }
+    }
+
+    private suspend fun bindBarcodeAndApply(boxQr: String, item: BoxItemEntity, productCode: String, currentMode: Mode) {
+        dao.insertProductBarcode(ProductBarcodeEntity(productCode, item.model, item.color, item.size))
+        dao.enqueueEvent(SyncEventEntity(UUID.randomUUID().toString(), "BIND_BARCODE", boxQr, color = item.color, model = item.model, size = item.size, scannedProductCode = productCode, clientTimestamp = Instant.now().toString()))
+        applyMovement(boxQr, item, productCode, currentMode, 1)
+    }
+
+    private suspend fun applyMovement(boxQr: String, item: BoxItemEntity, productCode: String, currentMode: Mode, qty: Int) {
+        val type = if (currentMode == Mode.OUT) "OUT" else "RETURN"
+        val newQty = if (currentMode == Mode.OUT) item.qtyCurrent - qty else item.qtyCurrent + qty
+        if (newQty < 0) { feedbackError("DIQQAT: ${item.size} qoldig‘i 0!"); return }
+        dao.updateItemQty(item.id, newQty)
+        val updated = dao.getBoxItems(boxQr)
+        val curr = updated.sumOf { it.qtyCurrent }
+        val init = updated.sumOf { it.qtyInitial }
+        dao.updateBoxStatus(boxQr, when { curr <= 0 -> "EMPTY"; curr < init -> "PARTIAL"; else -> "IN_STOCK" }, curr)
+        dao.enqueueEvent(SyncEventEntity(UUID.randomUUID().toString(), type, boxQr, item.id, item.size, item.color, item.model, qty, productCode, clientTimestamp = Instant.now().toString()))
+        renderBox(boxQr)
+        feedbackOk("${if (currentMode == Mode.OUT) "RASXOD -1" else "VOZVRAT +1"}: ${item.size} (${item.color}) -> $newQty")
+        refreshSyncBadge(); triggerSync(true)
+    }
+
+    private suspend fun renderBox(qr: String) {
+        val box = dao.getBox(qr) ?: return
+        val items = dao.getBoxItems(qr)
+        binding.tvBoxHeader.text = "${box.orderNo}  ·  Korobka №${box.boxNo}"
+        val stUz = when (box.status) { "CREATED" -> "Yaratilgan"; "IN_STOCK" -> "Omborda"; "PARTIAL" -> "Qisman rasxod"; "EMPTY" -> "Bo‘sh"; else -> box.status }
+        binding.tvBoxMeta.text = "QR: ${box.qrCode}  ·  $stUz  ·  Jami: ${box.totalCurrent}/${box.totalInitial}"
+        binding.itemsContainer.removeAllViews()
+        items.forEach {
+            val row = TextView(this).apply {
+                text = "${it.size}  (${it.color}) — ${it.qtyCurrent} / ${it.qtyInitial}\n${it.model}"
+                textSize = 14f; setTextColor(Color.parseColor("#0F172A"))
+                setPadding(14, 12, 14, 12); setBackgroundColor(Color.parseColor("#F1F5F9"))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { setMargins(0, 0, 0, 8) }
+            }
+            binding.itemsContainer.addView(row)
+        }
+    }
+
+    private fun refreshSyncBadge() {
+        lifecycleScope.launch {
+            val c = dao.getPendingCount()
+            binding.tvSyncStatus.text = if (c > 0) "Navbatda: $c amal (oflayn)" else "Barchasi sinxronlangan"
+        }
+    }
+
+    private fun triggerSync(silent: Boolean) {
+        lifecycleScope.launch {
+            val res = syncManager.syncAll()
+            refreshSyncBadge()
+            if (!silent) if (res.success) feedbackOk(res.message) else showBanner(res.message, "#FEF3C7", "#92400E")
+        }
+    }
+
+    private fun showBanner(text: String, bgHex: String, fgHex: String) {
+        binding.tvBanner.text = text
+        binding.tvBanner.setBackgroundColor(Color.parseColor(bgHex))
+        binding.tvBanner.setTextColor(Color.parseColor(fgHex))
+    }
+
+    private fun feedbackOk(msg: String) { showBanner(msg, "#DCFCE7", "#166534"); beepShort() }
+    private fun feedbackError(msg: String) {
+        showBanner(msg, "#FEE2E2", "#991B1B")
+        toneGen?.startTone(ToneGenerator.TONE_SUP_ERROR, 250)
+        (getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)?.vibrate(VibrationEffect.createOneShot(220, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+    private fun beepShort() { toneGen?.startTone(ToneGenerator.TONE_PROP_BEEP, 100) }
+}
