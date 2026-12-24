@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.OmborScanner" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#1D4ED8</item>
+        <item name="colorPrimaryVariant">#1E40AF</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#0F766E</item>
+    </style>
+</resources>
